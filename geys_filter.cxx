@@ -17,9 +17,31 @@ extern "C" {
 #include "../../ballet/block/fd_microblock.h"
 #include "../../ballet/base58/fd_base58.h"
 #include "../../disco/fd_txn_p.h"
-#include "../../flamenco/runtime/fd_runtime_helpers.h"
 #include "../../flamenco/runtime/sysvar/fd_sysvar_base.h"
-#include "../../flamenco/runtime/sysvar/fd_sysvar_slot_hashes.h"
+
+struct fd_slot_hash;
+typedef struct fd_slot_hash fd_slot_hash_t;
+
+struct fd_slot_hashes_global;
+typedef struct fd_slot_hashes_global fd_slot_hashes_global_t;
+
+int fd_runtime_load_txn_address_lookup_tables( fd_txn_t const *          txn,
+                                               uchar const *             payload,
+                                               fd_funk_t *               funk,
+                                               fd_funk_txn_xid_t const * xid,
+                                               ulong                     slot,
+                                               fd_slot_hash_t const *    hashes,
+                                               fd_acct_addr_t *          out_accts_alt );
+
+fd_slot_hashes_global_t * fd_sysvar_slot_hashes_read( fd_funk_t *               funk,
+                                                      fd_funk_txn_xid_t const * xid,
+                                                      uchar *                   slot_hashes_mem );
+
+fd_slot_hashes_global_t * fd_sysvar_slot_hashes_join( void *            shmem,
+                                                      fd_slot_hash_t ** slot_hash );
+
+void * fd_sysvar_slot_hashes_leave( fd_slot_hashes_global_t * slot_hashes_global,
+                                    fd_slot_hash_t *          slot_hash );
 }
 
 struct CompiledFilterAccount {

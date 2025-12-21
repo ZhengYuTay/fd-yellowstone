@@ -6,11 +6,12 @@
 #include "../../util/log/fd_log.h"
 #include "../../funk/fd_funk.h"
 #include "../../discof/replay/fd_replay_tile.h"
+#include "../../disco/fd_txn_p.h"
+#include "../../discof/replay/fd_exec.h"
 #include "../../tango/fd_tango_base.h"
 #include "../../util/wksp/fd_wksp_private.h"
 #include "../../disco/topo/fd_topo.h"
 #include "../../disco/store/fd_store.h"
-#include "../../discof/reasm/fd_reasm.h"
 #include <unistd.h>
 
 #define SHAM_LINK_CONTEXT geys_fd_ctx_t
@@ -18,31 +19,70 @@
 #include "sham_link.h"
 
 #define SHAM_LINK_CONTEXT geys_fd_ctx_t
-#define SHAM_LINK_NAME    repair_sham_link
+#define SHAM_LINK_NAME    replay_exec_sham_link
 #include "sham_link.h"
 
-#define GEYS_REASM_MAP_COL_CNT (1UL<<10)
-#define GEYS_REASM_MAP_COL_HEIGHT (128UL)
-struct geys_reasm_map {
-  struct geys_reasm_map_column {
-    ulong ele_cnt;  /* The number of shreds received in this column */    uchar end_found; /* Whether the last slice of the slot has been found */
-    fd_reasm_fec_t ele[GEYS_REASM_MAP_COL_HEIGHT];
-  } cols[GEYS_REASM_MAP_COL_CNT];
-  ulong head; /* Next open column */
-  ulong tail; /* Oldest column */
+#define SHAM_LINK_CONTEXT geys_fd_ctx_t
+#define SHAM_LINK_NAME    exec_replay_sham_link
+#include "sham_link.h"
+
+#define GEYS_TXN_CACHE_MAX  (1UL<<14)
+#define GEYS_TXN_CACHE_MASK (GEYS_TXN_CACHE_MAX-1UL)
+
+struct geys_txn_cache_entry {
+  ulong key;
+  int   valid;
+  fd_txn_p_t txn;
 };
-typedef struct geys_reasm_map geys_reasm_map_t;
+
+struct geys_txn_cache {
+  struct geys_txn_cache_entry * entries;
+};
+
+typedef struct geys_txn_cache geys_txn_cache_t;
+
+static inline ulong
+geys_txn_cache_key( ulong bank_idx, ulong txn_idx ) {
+  return (bank_idx<<32) | (txn_idx & 0xffffffffUL);
+}
+
+static inline void
+geys_txn_cache_init( geys_txn_cache_t * cache ) {
+  cache->entries = (struct geys_txn_cache_entry *)aligned_alloc( alignof(struct geys_txn_cache_entry),
+                                                                 GEYS_TXN_CACHE_MAX * sizeof(struct geys_txn_cache_entry) );
+  if( FD_UNLIKELY( !cache->entries ) ) FD_LOG_ERR(( "failed to allocate txn cache" ));
+  memset( cache->entries, 0, GEYS_TXN_CACHE_MAX * sizeof(struct geys_txn_cache_entry) );
+}
+
+static inline void
+geys_txn_cache_put( geys_txn_cache_t * cache, ulong key, fd_txn_p_t const * txn ) {
+  ulong idx = fd_ulong_hash( key ) & GEYS_TXN_CACHE_MASK;
+  struct geys_txn_cache_entry * entry = &cache->entries[ idx ];
+  entry->key = key;
+  entry->valid = 1;
+  fd_memcpy( &entry->txn, txn, sizeof(fd_txn_p_t) );
+}
+
+static inline fd_txn_p_t *
+geys_txn_cache_take( geys_txn_cache_t * cache, ulong key ) {
+  ulong idx = fd_ulong_hash( key ) & GEYS_TXN_CACHE_MASK;
+  struct geys_txn_cache_entry * entry = &cache->entries[ idx ];
+  if( !entry->valid || entry->key!=key ) return NULL;
+  entry->valid = 0;
+  return &entry->txn;
+}
 
 struct geys_fd_ctx {
   fd_spad_t * spad;
   fd_funk_t funk_ljoin[1];
   fd_funk_t * funk;
   fd_store_t * store;
-  geys_reasm_map_t * reasm_map;
   replay_sham_link_t * replay_notify;
-  repair_sham_link_t * repair_notify;
+  replay_exec_sham_link_t * replay_exec;
+  exec_replay_sham_link_t * exec_replay;
   geys_filter_t * filter;
   fd_replay_slot_completed_t last_slot_completed;
+  geys_txn_cache_t txn_cache;
 };
 typedef struct geys_fd_ctx geys_fd_ctx_t;
 
@@ -81,9 +121,6 @@ geys_fd_init( geys_fd_loop_args_t * args ) {
     FD_LOG_ERR(( "failed to join store" ));
   ctx->store = store;
 
-  ctx->reasm_map = (geys_reasm_map_t *)aligned_alloc( alignof(geys_reasm_map_t), sizeof(geys_reasm_map_t) );
-  memset(ctx->reasm_map, 0, sizeof(geys_reasm_map_t));
-
 #define SMAX 1LU<<30
   uchar * smem = aligned_alloc( FD_SPAD_ALIGN, SMAX );
   ctx->spad = fd_spad_join( fd_spad_new( smem, SMAX ) );
@@ -93,7 +130,10 @@ geys_fd_init( geys_fd_loop_args_t * args ) {
 
   ctx->replay_notify = replay_sham_link_new( aligned_alloc( replay_sham_link_align(), replay_sham_link_footprint() ), args->notify_wksp );
 
-  ctx->repair_notify = repair_sham_link_new( aligned_alloc( repair_sham_link_align(), repair_sham_link_footprint() ), args->repair_wksp );
+  geys_txn_cache_init( &ctx->txn_cache );
+  ctx->replay_exec = replay_exec_sham_link_new( aligned_alloc( replay_exec_sham_link_align(), replay_exec_sham_link_footprint() ), args->replay_exec_wksp );
+  ctx->exec_replay = exec_replay_sham_link_new( aligned_alloc( exec_replay_sham_link_align(), exec_replay_sham_link_footprint() ), args->exec_replay_wksp );
+  geys_filter_enable_fast_txn( ctx->filter, 1 );
 
   return ctx;
 }
@@ -105,10 +145,12 @@ geys_get_filter( geys_fd_ctx_t * ctx ) {
 
 void
 geys_fd_loop( geys_fd_ctx_t * ctx ) {
-  repair_sham_link_start( ctx->repair_notify );
   replay_sham_link_start( ctx->replay_notify );
+  replay_exec_sham_link_start( ctx->replay_exec );
+  exec_replay_sham_link_start( ctx->exec_replay );
   while( 1 ) {
-    repair_sham_link_poll( ctx->repair_notify, ctx );
+    replay_exec_sham_link_poll( ctx->replay_exec, ctx );
+    exec_replay_sham_link_poll( ctx->exec_replay, ctx );
     replay_sham_link_poll( ctx->replay_notify, ctx );
   }
 }
@@ -127,92 +169,39 @@ replay_sham_link_after_frag( geys_fd_ctx_t * ctx, ulong sig ) {
   if( FD_UNLIKELY( sig!=REPLAY_SIG_SLOT_COMPLETED ) ) return;
 
   fd_replay_slot_completed_t * msg = &(ctx->last_slot_completed);
-  ulong slot = msg->slot;
-  if( slot < ctx->reasm_map->tail || slot >= ctx->reasm_map->head ) return;
-  ulong col_idx = slot & (GEYS_REASM_MAP_COL_CNT - 1);
-  struct geys_reasm_map_column * col = &ctx->reasm_map->cols[col_idx];
-
-  FD_LOG_NOTICE(( "processing slot %lu (%lu fec sets)", slot, col->ele_cnt ));
-
-  fd_store_fec_t * list[GEYS_REASM_MAP_COL_HEIGHT];
-  for( ulong idx = 0; idx < col->ele_cnt; ) {
-    ulong end_idx = ULONG_MAX;
-    FD_SPAD_FRAME_BEGIN( ctx->spad ) {
-
-      /* Query the next batch */
-      fd_store_shacq( ctx->store );
-      ulong batch_sz = 0;
-      for( ulong i = idx; i < col->ele_cnt; i++ ) {
-        fd_reasm_fec_t * ele = &col->ele[i];
-        fd_store_fec_t * fec_p = list[i-idx] = fd_store_query( ctx->store, &ele->key );
-        if( !fec_p ) {
-          fd_store_shrel( ctx->store );
-          FD_LOG_WARNING(( "missing fec when assembling block %lu", slot ));
-          return;
-        }
-        batch_sz += fec_p->data_sz;
-        if( col->ele[i].data_complete ) {
-          end_idx = i;
-          break;
-        }
-      }
-      if( end_idx == ULONG_MAX ) {
-        fd_store_shrel( ctx->store );
-        FD_LOG_WARNING(( "missing data complete flag when assembling block %lu", slot ));
-        return;
-      }
-      uchar * blk_data = fd_spad_alloc( ctx->spad, alignof(ulong), batch_sz );
-      ulong batch_off = 0;
-      for( ulong i = idx; i <= end_idx; i++ ) {
-        fd_store_fec_t * fec_p = list[i-idx];
-        fd_memcpy( blk_data + batch_off, fec_p->data, fec_p->data_sz );
-        batch_off += fec_p->data_sz;
-      }
-      FD_TEST( batch_off == batch_sz );
-      fd_store_shrel( ctx->store );
-
-      geys_filter_notify( ctx->filter, msg, col->ele[end_idx].slot_complete, blk_data, batch_sz );
-
-    } FD_SPAD_FRAME_END;
-    idx = end_idx + 1;
-  }
+  geys_filter_notify( ctx->filter, msg, 1, NULL, 0UL );
 }
 
 void
-repair_sham_link_during_frag( geys_fd_ctx_t * ctx, ulong sig, ulong ctl, void const * msg, ulong sz ) {
-  (void)sig;
+replay_exec_sham_link_during_frag( geys_fd_ctx_t * ctx, ulong sig, ulong ctl, void const * msg, ulong sz ) {
   (void)ctl;
-  if( sz != (int)sizeof(fd_reasm_fec_t) ) return;
-  fd_reasm_fec_t * fec_msg = (fd_reasm_fec_t *)msg;
-  geys_reasm_map_t * reasm_map = ctx->reasm_map;
-
-  if( reasm_map->head == 0UL ) {
-    reasm_map->head = fec_msg->slot+1;
-    reasm_map->tail = fec_msg->slot;
-  }
-  if( fec_msg->slot < reasm_map->tail ) return; /* Do not go backwards */
-  while( fec_msg->slot >= reasm_map->tail + GEYS_REASM_MAP_COL_CNT ) {
-    FD_TEST( reasm_map->tail < reasm_map->head );
-    reasm_map->tail++;
-  }
-  while( fec_msg->slot >= reasm_map->head ) {
-    ulong col_idx = (reasm_map->head++) & (GEYS_REASM_MAP_COL_CNT - 1);
-    struct geys_reasm_map_column * col = &reasm_map->cols[col_idx];
-    col->ele_cnt = 0;
-  }
-  FD_TEST( fec_msg->slot >= reasm_map->tail && fec_msg->slot < reasm_map->head && reasm_map->head - reasm_map->tail <= GEYS_REASM_MAP_COL_CNT );
-
-  ulong col_idx = fec_msg->slot & (GEYS_REASM_MAP_COL_CNT - 1);
-  struct geys_reasm_map_column * col = &reasm_map->cols[col_idx];
-  if( col->ele_cnt ) {
-    FD_TEST( fec_msg->fec_set_idx > col->ele[col->ele_cnt-1].fec_set_idx );
-  }
-  FD_TEST( col->ele_cnt < GEYS_REASM_MAP_COL_HEIGHT );
-  col->ele[col->ele_cnt++] = *fec_msg;
+  if( (sig>>32)!=FD_EXEC_TT_TXN_EXEC ) return;
+  if( sz!=sizeof(fd_exec_txn_exec_msg_t) ) return;
+  fd_exec_txn_exec_msg_t const * exec_msg = (fd_exec_txn_exec_msg_t const *)msg;
+  ulong key = geys_txn_cache_key( exec_msg->bank_idx, exec_msg->txn_idx );
+  geys_txn_cache_put( &ctx->txn_cache, key, &exec_msg->txn );
 }
 
 void
-repair_sham_link_after_frag( geys_fd_ctx_t * ctx, ulong sig ) {
+replay_exec_sham_link_after_frag( geys_fd_ctx_t * ctx, ulong sig ) {
+  (void)ctx;
+  (void)sig;
+}
+
+void
+exec_replay_sham_link_during_frag( geys_fd_ctx_t * ctx, ulong sig, ulong ctl, void const * msg, ulong sz ) {
+  (void)ctl;
+  if( (sig>>32)!=FD_EXEC_TT_TXN_EXEC ) return;
+  if( sz!=sizeof(fd_exec_task_done_msg_t) ) return;
+  fd_exec_task_done_msg_t const * done = (fd_exec_task_done_msg_t const *)msg;
+  ulong key = geys_txn_cache_key( done->bank_idx, done->txn_exec->txn_idx );
+  fd_txn_p_t * txn_p = geys_txn_cache_take( &ctx->txn_cache, key );
+  if( FD_UNLIKELY( !txn_p ) ) return;
+  geys_filter_notify_txn_exec( ctx->filter, done->txn_exec->slot, txn_p );
+}
+
+void
+exec_replay_sham_link_after_frag( geys_fd_ctx_t * ctx, ulong sig ) {
   (void)ctx;
   (void)sig;
 }

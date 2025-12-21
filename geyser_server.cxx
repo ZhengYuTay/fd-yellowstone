@@ -26,7 +26,8 @@ ABSL_FLAG(uint16_t, port, 8754, "Server port for the service");
 ABSL_FLAG(std::string, funk_wksp, "fd1_funk.wksp", "Funk workspace");
 ABSL_FLAG(std::string, store_wksp, "fd1_store.wksp", "Store workspace");
 ABSL_FLAG(std::string, notify_wksp, "fd1_replay_out.wksp", "Source of replay notifications");
-ABSL_FLAG(std::string, repair_wksp, "fd1_repair_repla.wksp", "Source of fec sets");
+ABSL_FLAG(std::string, replay_exec_wksp, "fd1_replay_exec.wksp", "Source of replay->exec transaction messages");
+ABSL_FLAG(std::string, exec_replay_wksp, "fd1_exec_replay.wksp", "Source of exec->replay completion messages");
 
 void
 RunServer(uint16_t port, geys_fd_ctx_t * loop_ctx) {
@@ -68,7 +69,8 @@ int main(int argc, char** argv) {
   snprintf( loop_args.funk_wksp,   sizeof(loop_args.funk_wksp),   "%s", absl::GetFlag(FLAGS_funk_wksp).c_str()   );
   snprintf( loop_args.store_wksp,  sizeof(loop_args.store_wksp),  "%s", absl::GetFlag(FLAGS_store_wksp).c_str()  );
   snprintf( loop_args.notify_wksp, sizeof(loop_args.notify_wksp), "%s", absl::GetFlag(FLAGS_notify_wksp).c_str() );
-  snprintf( loop_args.repair_wksp, sizeof(loop_args.repair_wksp), "%s", absl::GetFlag(FLAGS_repair_wksp).c_str() );
+  snprintf( loop_args.replay_exec_wksp, sizeof(loop_args.replay_exec_wksp), "%s", absl::GetFlag(FLAGS_replay_exec_wksp).c_str() );
+  snprintf( loop_args.exec_replay_wksp, sizeof(loop_args.exec_replay_wksp), "%s", absl::GetFlag(FLAGS_exec_replay_wksp).c_str() );
   geys_fd_ctx_t * loop_ctx = geys_fd_init( &loop_args );
 
   std::thread tid([loop_ctx](){ geys_fd_loop(loop_ctx); });

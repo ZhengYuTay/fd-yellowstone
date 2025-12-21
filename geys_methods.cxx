@@ -310,6 +310,30 @@ getTxnInfo(fd_replay_slot_completed_t * msg, fd_txn_t * txn, fd_pubkey_t * accs,
   return info;
 }
 
+static ::geyser::SubscribeUpdateTransactionInfo *
+getTxnInfoFromPayload(fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const * sigs, uchar const * recent_blockhash) {
+  auto* info = new ::geyser::SubscribeUpdateTransactionInfo();
+  info->set_allocated_signature(new ::std::string((const char *)sigs, 64));
+  auto* txn3 = new ::solana::storage::ConfirmedBlock::Transaction();
+  info->set_allocated_transaction(txn3);
+  for( uint i = 0UL; i < txn->signature_cnt; i++ ) {
+    txn3->mutable_signatures()->AddAllocated(new ::std::string((const char*)&sigs[i], 64));
+  }
+  auto* mess = new ::solana::storage::ConfirmedBlock::Message();
+  txn3->set_allocated_message(mess);
+  auto* head = new ::solana::storage::ConfirmedBlock::MessageHeader();
+  mess->set_allocated_header(head);
+  head->set_num_required_signatures( 1 );
+  head->set_num_readonly_signed_accounts( txn->readonly_signed_cnt );
+  head->set_num_readonly_unsigned_accounts( txn->readonly_unsigned_cnt );
+  for( uint i = 0; i < txn->acct_addr_cnt; i++ ) {
+    mess->mutable_account_keys()->AddAllocated(new ::std::string((const char*)&accs[i], 32));
+  }
+  mess->set_allocated_recent_blockhash(new ::std::string((const char *)recent_blockhash, 32));
+
+  return info;
+}
+
 void
 GeyserServiceImpl::updateTxn(GeyserSubscribeReactor_t * reactor, fd_replay_slot_completed_t * msg, fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const * sigs) {
   auto* update = getSubscribeUpdate();
@@ -317,6 +341,18 @@ GeyserServiceImpl::updateTxn(GeyserSubscribeReactor_t * reactor, fd_replay_slot_
   update->set_allocated_transaction(txn2);
   txn2->set_slot(msg->slot);
   auto* info = getTxnInfo( msg, txn, accs, sigs );
+  txn2->set_allocated_transaction(info);
+
+  reactor->Update( update );
+}
+
+void
+GeyserServiceImpl::updateTxnExec(GeyserSubscribeReactor_t * reactor, ulong slot, fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const * sigs, uchar const * recent_blockhash) {
+  auto* update = getSubscribeUpdate();
+  auto* txn2 = new ::geyser::SubscribeUpdateTransaction();
+  update->set_allocated_transaction(txn2);
+  txn2->set_slot(slot);
+  auto* info = getTxnInfoFromPayload( txn, accs, sigs, recent_blockhash );
   txn2->set_allocated_transaction(info);
 
   reactor->Update( update );

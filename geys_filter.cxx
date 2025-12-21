@@ -17,6 +17,9 @@ extern "C" {
 #include "../../ballet/block/fd_microblock.h"
 #include "../../ballet/base58/fd_base58.h"
 #include "../../disco/fd_txn_p.h"
+#include "../../flamenco/runtime/fd_runtime_helpers.h"
+#include "../../flamenco/runtime/sysvar/fd_sysvar_base.h"
+#include "../../flamenco/runtime/sysvar/fd_sysvar_slot_hashes.h"
 }
 
 struct CompiledFilterAccount {
@@ -56,7 +59,7 @@ class CompiledFilter {
 
     bool filterAccount(fd_pubkey_t * key, fd_account_meta_t * meta, const uchar * val, ulong val_sz);
     bool filterSlot(fd_replay_slot_completed_t * msg);
-    bool filterTxn(fd_replay_slot_completed_t * msg, fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const * sigs);
+    bool filterTxn(fd_replay_slot_completed_t * msg, fd_txn_t * txn, fd_pubkey_t * accs, ulong acct_cnt, fd_ed25519_sig_t const * sigs);
 
     bool compile_internal(::geyser::SubscribeRequest * request);
 
@@ -164,11 +167,14 @@ CompiledFilter::filterSlot(fd_replay_slot_completed_t * msg) {
 }
 
 bool
-CompiledFilter::filterTxn(fd_replay_slot_completed_t * msg, fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const * sigs) {
+CompiledFilter::filterTxn(fd_replay_slot_completed_t * msg, fd_txn_t * txn, fd_pubkey_t * accs, ulong acct_cnt, fd_ed25519_sig_t const * sigs) {
+  (void)msg;
+  (void)txn;
+  (void)sigs;
   for( auto& f : txns_ ) {
     if( !f->acct_include_.empty() ) {
       for( auto& h : f->acct_include_ ) {
-        for( uint j = 0; j < txn->acct_addr_cnt; ++j ) {
+        for( uint j = 0; j < acct_cnt; ++j ) {
           if( !memcmp( h.uc, accs[j].uc, 32 ) ) goto success;
         }
       }
@@ -177,14 +183,14 @@ CompiledFilter::filterTxn(fd_replay_slot_completed_t * msg, fd_txn_t * txn, fd_p
     }
     if( !f->acct_exclude_.empty() ) {
       for( auto& h : f->acct_exclude_ ) {
-        for( uint j = 0; j < txn->acct_addr_cnt; ++j ) {
+        for( uint j = 0; j < acct_cnt; ++j ) {
           if( !memcmp( h.uc, accs[j].uc, 32 ) ) return false;
         }
       }
     }
     if( !f->acct_required_.empty() ) {
       for( auto& h : f->acct_required_ ) {
-        for( uint j = 0; j < txn->acct_addr_cnt; ++j ) {
+        for( uint j = 0; j < acct_cnt; ++j ) {
           if( !memcmp( h.uc, accs[j].uc, 32 ) ) goto success2;
         }
         return false;
@@ -208,15 +214,37 @@ struct geys_filter {
     GeyserServiceImpl * serv_;
     bool load_accts_ = false;
     bool acct_updates_ = false;
+    bool txn_acct_filters_ = false;
     bool fast_txn_ = false;
+    fd_funk_txn_xid_t slot_hashes_xid_;
+    fd_slot_hash_t * slot_hashes_ = NULL;
+    bool slot_hashes_valid_ = false;
+    alignas(FD_SYSVAR_SLOT_HASHES_ALIGN) uchar slot_hashes_mem_[FD_SYSVAR_SLOT_HASHES_FOOTPRINT];
 
-    geys_filter(fd_spad_t * spad, fd_funk_t * funk) : spad_(spad), funk_(funk) { }
+    geys_filter(fd_spad_t * spad, fd_funk_t * funk) : spad_(spad), funk_(funk) {
+      fd_memset( &slot_hashes_xid_, 0, sizeof(slot_hashes_xid_) );
+    }
     void notify_acct(ulong slot, fd_pubkey_t * key, fd_ed25519_sig_t const * sig, fd_account_meta_t * meta, const uchar * val, ulong val_sz);
     void notify_acct_fast(ulong slot, fd_pubkey_t * key, fd_ed25519_sig_t const * sig, fd_account_meta_t * meta, const uchar * val, ulong val_sz);
     void notify_slot(fd_replay_slot_completed_t * msg);
     void notify_txn(fd_replay_slot_completed_t * msg, fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const * sigs);
     void notify_txn_block(fd_replay_slot_completed_t * msg, fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const * sigs);
     void notify_txn_exec(ulong slot, ulong bank_idx, fd_txn_p_t const * txn_p);
+
+    fd_slot_hash_t const * slot_hashes_for_xid( fd_funk_txn_xid_t const * xid ) {
+      if( FD_UNLIKELY( !slot_hashes_valid_ || !fd_funk_txn_xid_eq( &slot_hashes_xid_, xid ) ) ) {
+        fd_slot_hashes_global_t * slot_hashes_global = fd_sysvar_slot_hashes_read( funk_, xid, slot_hashes_mem_ );
+        if( FD_UNLIKELY( !slot_hashes_global ) ) {
+          slot_hashes_valid_ = false;
+          slot_hashes_ = NULL;
+          return NULL;
+        }
+        fd_sysvar_slot_hashes_join( slot_hashes_global, &slot_hashes_ );
+        slot_hashes_xid_ = *xid;
+        slot_hashes_valid_ = true;
+      }
+      return slot_hashes_;
+    }
 };
 
 static inline fd_funk_rec_key_t
@@ -271,6 +299,12 @@ geys_filter_add_sub(geys_filter_t * filter, /* SubscribeRequest*/ void * request
   filter->elems_.push_back( { f, reactor } );
 
   if( !request->accounts().empty() ) filter->acct_updates_ = true;
+  for( auto const & t : f->txns_ ) {
+    if( !t->acct_include_.empty() || !t->acct_exclude_.empty() || !t->acct_required_.empty() ) {
+      filter->txn_acct_filters_ = true;
+      break;
+    }
+  }
 
   bool needs_accts = !request->accounts().empty();
   if( !needs_accts ) {
@@ -294,14 +328,22 @@ geys_filter_un_sub(geys_filter_t * filter, GeyserSubscribeReactor_t * reactor) {
 
   bool load_accts = false;
   bool acct_updates = false;
+  bool txn_acct_filters = false;
   for( auto const & i : filter->elems_ ) {
     if( !i.filter_->accts_.empty() ) { load_accts = true; acct_updates = true; }
+    for( auto const & t : i.filter_->txns_ ) {
+      if( !t->acct_include_.empty() || !t->acct_exclude_.empty() || !t->acct_required_.empty() ) {
+        txn_acct_filters = true;
+        break;
+      }
+    }
     for( auto const & blk : i.filter_->blks_ ) {
       if( blk->include_accounts_ ) { load_accts = true; break; }
     }
   }
   filter->load_accts_ = load_accts;
   filter->acct_updates_ = acct_updates;
+  filter->txn_acct_filters_ = txn_acct_filters;
 }
 
 void
@@ -339,14 +381,34 @@ geys_filter::notify_slot(fd_replay_slot_completed_t * msg) {
 
 void
 geys_filter::notify_txn(fd_replay_slot_completed_t * msg, fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const * sigs) {
+  uchar const * payload = ((uchar const *)sigs) - txn->signature_off;
+  fd_pubkey_t * accs_filter = accs;
+  ulong acct_cnt = txn->acct_addr_cnt;
+  fd_acct_addr_t alt_accts[FD_TXN_ACCT_ADDR_MAX];
+  fd_pubkey_t accs_all[FD_TXN_ACCT_ADDR_MAX];
+
+  if( txn->addr_table_adtl_cnt && (load_accts_ || txn_acct_filters_) ) {
+    fd_funk_txn_xid_t xid = { .ul = { msg->slot, msg->bank_idx } };
+    fd_slot_hash_t const * hashes = slot_hashes_for_xid( &xid );
+    if( hashes ) {
+      int err = fd_runtime_load_txn_address_lookup_tables( txn, payload, funk_, &xid, msg->slot, hashes, alt_accts );
+      if( FD_LIKELY( !err ) ) {
+        fd_memcpy( accs_all, accs, txn->acct_addr_cnt * sizeof(fd_pubkey_t) );
+        fd_memcpy( accs_all + txn->acct_addr_cnt, alt_accts, txn->addr_table_adtl_cnt * sizeof(fd_pubkey_t) );
+        accs_filter = accs_all;
+        acct_cnt = txn->acct_addr_cnt + txn->addr_table_adtl_cnt;
+      }
+    }
+  }
+
   for( auto& i : elems_ ) {
-    if( i.filter_->filterTxn(msg, txn, accs, sigs) ) {
-      GeyserServiceImpl::updateTxn(i.reactor_, msg, txn, accs, sigs);
+    if( i.filter_->filterTxn(msg, txn, accs_filter, acct_cnt, sigs) ) {
+      GeyserServiceImpl::updateTxn(i.reactor_, msg, txn, accs, sigs, payload);
     }
     for( auto& j : i.filter_->blks_ ) {
       if( j->include_transactions_ ) {
         if( !j->currentBlock_ ) j->currentBlock_ = new ::geyser::SubscribeUpdateBlock();
-        GeyserServiceImpl::addTxn(j->currentBlock_, msg, txn, accs, sigs);
+        GeyserServiceImpl::addTxn(j->currentBlock_, msg, txn, accs, sigs, payload);
       }
     }
   }
@@ -354,11 +416,12 @@ geys_filter::notify_txn(fd_replay_slot_completed_t * msg, fd_txn_t * txn, fd_pub
 
 void
 geys_filter::notify_txn_block(fd_replay_slot_completed_t * msg, fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const * sigs) {
+  uchar const * payload = ((uchar const *)sigs) - txn->signature_off;
   for( auto& i : elems_ ) {
     for( auto& j : i.filter_->blks_ ) {
       if( j->include_transactions_ ) {
         if( !j->currentBlock_ ) j->currentBlock_ = new ::geyser::SubscribeUpdateBlock();
-        GeyserServiceImpl::addTxn(j->currentBlock_, msg, txn, accs, sigs);
+        GeyserServiceImpl::addTxn(j->currentBlock_, msg, txn, accs, sigs, payload);
       }
     }
   }
@@ -367,13 +430,33 @@ geys_filter::notify_txn_block(fd_replay_slot_completed_t * msg, fd_txn_t * txn, 
 void
 geys_filter::notify_txn_exec(ulong slot, ulong bank_idx, fd_txn_p_t const * txn_p) {
   fd_txn_t * txn = TXN( txn_p );
-  fd_pubkey_t * accs = (fd_pubkey_t *)(txn_p->payload + txn->acct_addr_off);
-  fd_ed25519_sig_t const * sigs = (fd_ed25519_sig_t const *)(txn_p->payload + txn->signature_off);
-  uchar const * recent_blockhash = fd_txn_get_recent_blockhash( txn, txn_p->payload );
+  uchar const * payload = txn_p->payload;
+  fd_pubkey_t * accs = (fd_pubkey_t *)(payload + txn->acct_addr_off);
+  fd_ed25519_sig_t const * sigs = (fd_ed25519_sig_t const *)(payload + txn->signature_off);
+  fd_pubkey_t * accs_filter = accs;
+  ulong acct_cnt = txn->acct_addr_cnt;
+  int alt_ok = 0;
+  fd_acct_addr_t alt_accts[FD_TXN_ACCT_ADDR_MAX];
+  fd_pubkey_t accs_all[FD_TXN_ACCT_ADDR_MAX];
+
+  if( txn->addr_table_adtl_cnt && (acct_updates_ || txn_acct_filters_) ) {
+    fd_funk_txn_xid_t xid = { .ul = { slot, bank_idx } };
+    fd_slot_hash_t const * hashes = slot_hashes_for_xid( &xid );
+    if( hashes ) {
+      int err = fd_runtime_load_txn_address_lookup_tables( txn, payload, funk_, &xid, slot, hashes, alt_accts );
+      if( FD_LIKELY( !err ) ) {
+        alt_ok = 1;
+        fd_memcpy( accs_all, accs, txn->acct_addr_cnt * sizeof(fd_pubkey_t) );
+        fd_memcpy( accs_all + txn->acct_addr_cnt, alt_accts, txn->addr_table_adtl_cnt * sizeof(fd_pubkey_t) );
+        accs_filter = accs_all;
+        acct_cnt = txn->acct_addr_cnt + txn->addr_table_adtl_cnt;
+      }
+    }
+  }
 
   for( auto& i : elems_ ) {
-    if( i.filter_->filterTxn(NULL, txn, accs, sigs) ) {
-      GeyserServiceImpl::updateTxnExec(i.reactor_, slot, txn, accs, sigs, recent_blockhash);
+    if( i.filter_->filterTxn(NULL, txn, accs_filter, acct_cnt, sigs) ) {
+      GeyserServiceImpl::updateTxnExec(i.reactor_, slot, txn, accs, sigs, payload);
     }
   }
 
@@ -400,6 +483,25 @@ geys_filter::notify_txn_exec(ulong slot, ulong bank_idx, fd_txn_p_t const * txn_
       }
 
       fd_spad_pop(spad_);
+    }
+
+    if( alt_ok ) {
+      fd_pubkey_t const * alt_pubkeys = (fd_pubkey_t const *)alt_accts;
+      for( int i = 0; i < (int)txn->addr_table_adtl_cnt; i++ ) {
+        bool writable = (i < (int)txn->addr_table_adtl_writable_cnt);
+        if( !writable ) continue;
+
+        fd_spad_push(spad_);
+
+        fd_funk_rec_key_t recid = geys_funk_acc_key(&alt_pubkeys[i]);
+        ulong val_sz = 0UL;
+        uchar * val = geys_filter_copy_account( spad_, funk_, funk_txn, &recid, &val_sz );
+        if( val && val_sz>=sizeof(fd_account_meta_t) ) {
+          notify_acct_fast(slot, (fd_pubkey_t *)&alt_pubkeys[i], sigs, (fd_account_meta_t *)val, val + sizeof(fd_account_meta_t), val_sz - sizeof(fd_account_meta_t));
+        }
+
+        fd_spad_pop(spad_);
+      }
     }
   }
 }
@@ -437,6 +539,10 @@ geys_filter_notify(geys_filter_t * filter, fd_replay_slot_completed_t * msg, int
   xid.ul[0] = msg->slot;
   xid.ul[1] = msg->bank_idx;
   fd_funk_txn_t * funk_txn = fd_funk_txn_query( &xid, txn_map );
+  fd_slot_hash_t const * hashes = NULL;
+  if( filter->load_accts_ || filter->txn_acct_filters_ ) {
+    hashes = filter->slot_hashes_for_xid( &xid );
+  }
 
   ulong blockoff = 0;
   while (blockoff < blk_sz) {
@@ -473,6 +579,13 @@ geys_filter_notify(geys_filter_t * filter, fd_replay_slot_completed_t * msg, int
 
         /* Loop across accoounts */
         if( filter->load_accts_ ) {
+          int alt_ok = 0;
+          fd_acct_addr_t alt_accts[FD_TXN_ACCT_ADDR_MAX];
+          if( txn->addr_table_adtl_cnt && hashes ) {
+            int err = fd_runtime_load_txn_address_lookup_tables( txn, raw, filter->funk_, &xid, msg->slot, hashes, alt_accts );
+            if( FD_LIKELY( !err ) ) alt_ok = 1;
+          }
+
           for( int i = 0; i < txn->acct_addr_cnt; i++ ) {
             bool writable = ((i < txn->signature_cnt - txn->readonly_signed_cnt) ||
                              ((i >= txn->signature_cnt) && (i < txn->acct_addr_cnt - txn->readonly_unsigned_cnt)));
@@ -488,6 +601,25 @@ geys_filter_notify(geys_filter_t * filter, fd_replay_slot_completed_t * msg, int
             }
 
             fd_spad_pop(filter->spad_);
+          }
+
+          if( alt_ok ) {
+            fd_pubkey_t const * alt_pubkeys = (fd_pubkey_t const *)alt_accts;
+            for( int i = 0; i < (int)txn->addr_table_adtl_cnt; i++ ) {
+              bool writable = (i < (int)txn->addr_table_adtl_writable_cnt);
+              if( !writable ) continue;
+
+              fd_spad_push(filter->spad_);
+
+              fd_funk_rec_key_t recid = geys_funk_acc_key(&alt_pubkeys[i]);
+              ulong val_sz = 0UL;
+              uchar * val = geys_filter_copy_account( filter->spad_, filter->funk_, funk_txn, &recid, &val_sz );
+              if( val && val_sz>=sizeof(fd_account_meta_t) ) {
+                filter->notify_acct(msg->slot, (fd_pubkey_t *)&alt_pubkeys[i], sigs, (fd_account_meta_t *)val, val + sizeof(fd_account_meta_t), val_sz - sizeof(fd_account_meta_t));
+              }
+
+              fd_spad_pop(filter->spad_);
+            }
           }
         }
 

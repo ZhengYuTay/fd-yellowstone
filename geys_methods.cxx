@@ -286,32 +286,25 @@ GeyserServiceImpl::updateSlot(GeyserSubscribeReactor_t * reactor, fd_replay_slot
   reactor->Update( update );
 }
 
-static ::geyser::SubscribeUpdateTransactionInfo *
-getTxnInfo(fd_replay_slot_completed_t * msg, fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const * sigs) {
-  auto* info = new ::geyser::SubscribeUpdateTransactionInfo();
-  info->set_allocated_signature(new ::std::string((const char *)sigs, 64));
-  auto* txn3 = new ::solana::storage::ConfirmedBlock::Transaction();
-  info->set_allocated_transaction(txn3);
-  for( uint i = 0UL; i < txn->signature_cnt; i++ ) {
-    txn3->mutable_signatures()->AddAllocated(new ::std::string((const char*)&sigs[i], 64));
-  }
-  auto* mess = new ::solana::storage::ConfirmedBlock::Message();
-  txn3->set_allocated_message(mess);
-  auto* head = new ::solana::storage::ConfirmedBlock::MessageHeader();
-  mess->set_allocated_header(head);
-  head->set_num_required_signatures( 1 );
-  head->set_num_readonly_signed_accounts( txn->readonly_signed_cnt );
-  head->set_num_readonly_unsigned_accounts( txn->readonly_unsigned_cnt );
-  for( uint i = 0; i < txn->acct_addr_cnt; i++ ) {
-    mess->mutable_account_keys()->AddAllocated(new ::std::string((const char*)&accs[i], 32));
-  }
-  mess->set_allocated_recent_blockhash(new ::std::string((const char *)msg->block_hash.uc, 32));
+static void
+addTxnAddressTableLookups(::solana::storage::ConfirmedBlock::Message * mess,
+                          fd_txn_t const *                         txn,
+                          uchar const *                            payload) {
+  if( FD_LIKELY( txn->addr_table_lookup_cnt==0 ) ) return;
 
-  return info;
+  fd_txn_acct_addr_lut_t const * luts = fd_txn_get_address_tables_const( txn );
+  for( ulong i = 0UL; i < txn->addr_table_lookup_cnt; i++ ) {
+    fd_txn_acct_addr_lut_t const * lut = &luts[i];
+    fd_pubkey_t addr = FD_LOAD( fd_pubkey_t, payload + lut->addr_off );
+    auto * lookup = mess->add_address_table_lookups();
+    lookup->set_account_key(::std::string((const char *)&addr, 32));
+    lookup->set_writable_indexes(::std::string((const char *)(payload + lut->writable_off), lut->writable_cnt));
+    lookup->set_readonly_indexes(::std::string((const char *)(payload + lut->readonly_off), lut->readonly_cnt));
+  }
 }
 
 static ::geyser::SubscribeUpdateTransactionInfo *
-getTxnInfoFromPayload(fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const * sigs, uchar const * recent_blockhash) {
+getTxnInfo(fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const * sigs, uchar const * payload) {
   auto* info = new ::geyser::SubscribeUpdateTransactionInfo();
   info->set_allocated_signature(new ::std::string((const char *)sigs, 64));
   auto* txn3 = new ::solana::storage::ConfirmedBlock::Transaction();
@@ -323,36 +316,38 @@ getTxnInfoFromPayload(fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const
   txn3->set_allocated_message(mess);
   auto* head = new ::solana::storage::ConfirmedBlock::MessageHeader();
   mess->set_allocated_header(head);
-  head->set_num_required_signatures( 1 );
+  head->set_num_required_signatures( txn->signature_cnt );
   head->set_num_readonly_signed_accounts( txn->readonly_signed_cnt );
   head->set_num_readonly_unsigned_accounts( txn->readonly_unsigned_cnt );
   for( uint i = 0; i < txn->acct_addr_cnt; i++ ) {
     mess->mutable_account_keys()->AddAllocated(new ::std::string((const char*)&accs[i], 32));
   }
-  mess->set_allocated_recent_blockhash(new ::std::string((const char *)recent_blockhash, 32));
+  mess->set_versioned( txn->transaction_version!=FD_TXN_VLEGACY );
+  mess->set_allocated_recent_blockhash(new ::std::string((const char *)fd_txn_get_recent_blockhash( txn, payload ), 32));
+  addTxnAddressTableLookups( mess, txn, payload );
 
   return info;
 }
 
 void
-GeyserServiceImpl::updateTxn(GeyserSubscribeReactor_t * reactor, fd_replay_slot_completed_t * msg, fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const * sigs) {
+GeyserServiceImpl::updateTxn(GeyserSubscribeReactor_t * reactor, fd_replay_slot_completed_t * msg, fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const * sigs, uchar const * payload) {
   auto* update = getSubscribeUpdate();
   auto* txn2 = new ::geyser::SubscribeUpdateTransaction();
   update->set_allocated_transaction(txn2);
   txn2->set_slot(msg->slot);
-  auto* info = getTxnInfo( msg, txn, accs, sigs );
+  auto* info = getTxnInfo( txn, accs, sigs, payload );
   txn2->set_allocated_transaction(info);
 
   reactor->Update( update );
 }
 
 void
-GeyserServiceImpl::updateTxnExec(GeyserSubscribeReactor_t * reactor, ulong slot, fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const * sigs, uchar const * recent_blockhash) {
+GeyserServiceImpl::updateTxnExec(GeyserSubscribeReactor_t * reactor, ulong slot, fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const * sigs, uchar const * payload) {
   auto* update = getSubscribeUpdate();
   auto* txn2 = new ::geyser::SubscribeUpdateTransaction();
   update->set_allocated_transaction(txn2);
   txn2->set_slot(slot);
-  auto* info = getTxnInfoFromPayload( txn, accs, sigs, recent_blockhash );
+  auto* info = getTxnInfo( txn, accs, sigs, payload );
   txn2->set_allocated_transaction(info);
 
   reactor->Update( update );
@@ -366,8 +361,9 @@ GeyserServiceImpl::addAcct(::geyser::SubscribeUpdateBlock * blk, ulong slot, fd_
 }
 
 void
-GeyserServiceImpl::addTxn(::geyser::SubscribeUpdateBlock * blk, fd_replay_slot_completed_t * msg, fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const * sigs) {
-  auto* info = getTxnInfo( msg, txn, accs, sigs );
+GeyserServiceImpl::addTxn(::geyser::SubscribeUpdateBlock * blk, fd_replay_slot_completed_t * msg, fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const * sigs, uchar const * payload) {
+  (void)msg;
+  auto* info = getTxnInfo( txn, accs, sigs, payload );
   blk->mutable_transactions()->AddAllocated(info);
   blk->set_executed_transaction_count(blk->executed_transaction_count() + 1);
 }

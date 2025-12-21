@@ -66,10 +66,10 @@ class GeyserServiceImpl final : public geyser::Geyser::CallbackService{
 
     static void updateAcct(GeyserSubscribeReactor_t * reactor, ulong slot, fd_pubkey_t * key, fd_ed25519_sig_t const * sig, fd_account_meta_t * meta, const uchar * val, ulong val_sz) ;
     static void updateSlot(GeyserSubscribeReactor_t * reactor, fd_replay_slot_completed_t * msg);
-    static void updateTxn(GeyserSubscribeReactor_t * reactor, fd_replay_slot_completed_t * msg, fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const * sigs);
-    static void updateTxnExec(GeyserSubscribeReactor_t * reactor, ulong slot, fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const * sigs, uchar const * recent_blockhash);
+    static void updateTxn(GeyserSubscribeReactor_t * reactor, fd_replay_slot_completed_t * msg, fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const * sigs, uchar const * payload);
+    static void updateTxnExec(GeyserSubscribeReactor_t * reactor, ulong slot, fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const * sigs, uchar const * payload);
 
     static void addAcct(::geyser::SubscribeUpdateBlock * blk, ulong slot, fd_pubkey_t * key, fd_ed25519_sig_t const * sig, fd_account_meta_t * meta, const uchar * val, ulong val_sz) ;
-    static void addTxn(::geyser::SubscribeUpdateBlock * blk, fd_replay_slot_completed_t * msg, fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const * sigs);
+    static void addTxn(::geyser::SubscribeUpdateBlock * blk, fd_replay_slot_completed_t * msg, fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const * sigs, uchar const * payload);
     static void sendUpdateBlock( GeyserSubscribeReactor_t * reactor, ::geyser::SubscribeUpdateBlock * blk, fd_replay_slot_completed_t * msg );
 };

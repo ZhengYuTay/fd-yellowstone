@@ -197,7 +197,7 @@ exec_replay_sham_link_during_frag( geys_fd_ctx_t * ctx, ulong sig, ulong ctl, vo
   ulong key = geys_txn_cache_key( done->bank_idx, done->txn_exec->txn_idx );
   fd_txn_p_t * txn_p = geys_txn_cache_take( &ctx->txn_cache, key );
   if( FD_UNLIKELY( !txn_p ) ) return;
-  geys_filter_notify_txn_exec( ctx->filter, done->txn_exec->slot, txn_p );
+  geys_filter_notify_txn_exec( ctx->filter, done->txn_exec->slot, done->bank_idx, txn_p );
 }
 
 void

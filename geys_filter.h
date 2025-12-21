@@ -31,7 +31,7 @@ void geys_filter_un_sub(geys_filter_t * filter, GeyserSubscribeReactor_t * react
 
 void geys_filter_notify(geys_filter_t * filter, fd_replay_slot_completed_t * msg, int slot_complete, uchar * blk_data, ulong blk_sz);
 
-void geys_filter_notify_txn_exec(geys_filter_t * filter, ulong slot, fd_txn_p_t const * txn_p);
+void geys_filter_notify_txn_exec(geys_filter_t * filter, ulong slot, ulong bank_idx, fd_txn_p_t const * txn_p);
 
 void geys_filter_enable_fast_txn(geys_filter_t * filter, int enable);
 

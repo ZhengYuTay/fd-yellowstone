@@ -216,7 +216,7 @@ struct geys_filter {
     void notify_slot(fd_replay_slot_completed_t * msg);
     void notify_txn(fd_replay_slot_completed_t * msg, fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const * sigs);
     void notify_txn_block(fd_replay_slot_completed_t * msg, fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const * sigs);
-    void notify_txn_exec(ulong slot, fd_txn_p_t const * txn_p);
+    void notify_txn_exec(ulong slot, ulong bank_idx, fd_txn_p_t const * txn_p);
 };
 
 static inline fd_funk_rec_key_t
@@ -365,7 +365,7 @@ geys_filter::notify_txn_block(fd_replay_slot_completed_t * msg, fd_txn_t * txn, 
 }
 
 void
-geys_filter::notify_txn_exec(ulong slot, fd_txn_p_t const * txn_p) {
+geys_filter::notify_txn_exec(ulong slot, ulong bank_idx, fd_txn_p_t const * txn_p) {
   fd_txn_t * txn = TXN( txn_p );
   fd_pubkey_t * accs = (fd_pubkey_t *)(txn_p->payload + txn->acct_addr_off);
   fd_ed25519_sig_t const * sigs = (fd_ed25519_sig_t const *)(txn_p->payload + txn->signature_off);
@@ -380,8 +380,10 @@ geys_filter::notify_txn_exec(ulong slot, fd_txn_p_t const * txn_p) {
   if( acct_updates_ ) {
     fd_funk_txn_map_t * txn_map = fd_funk_txn_map( funk_ );
     fd_funk_txn_xid_t xid;
-    xid.ul[0] = xid.ul[1] = slot;
+    xid.ul[0] = slot;
+    xid.ul[1] = bank_idx;
     fd_funk_txn_t * funk_txn = fd_funk_txn_query( &xid, txn_map );
+    if( FD_UNLIKELY( !funk_txn ) ) return;
 
     for( int i = 0; i < txn->acct_addr_cnt; i++ ) {
       bool writable = ((i < (int)txn->signature_cnt - txn->readonly_signed_cnt) ||
@@ -432,7 +434,8 @@ geys_filter_notify(geys_filter_t * filter, fd_replay_slot_completed_t * msg, int
 
   fd_funk_txn_map_t * txn_map = fd_funk_txn_map( filter->funk_ );
   fd_funk_txn_xid_t xid;
-  xid.ul[0] = xid.ul[1] = msg->slot;
+  xid.ul[0] = msg->slot;
+  xid.ul[1] = msg->bank_idx;
   fd_funk_txn_t * funk_txn = fd_funk_txn_query( &xid, txn_map );
 
   ulong blockoff = 0;
@@ -507,11 +510,11 @@ geys_filter_notify(geys_filter_t * filter, fd_replay_slot_completed_t * msg, int
 }
 
 void
-geys_filter_notify_txn_exec(geys_filter_t * filter, ulong slot, fd_txn_p_t const * txn_p) {
+geys_filter_notify_txn_exec(geys_filter_t * filter, ulong slot, ulong bank_idx, fd_txn_p_t const * txn_p) {
   if( FD_UNLIKELY( !filter->serv_ ) ) return;
   std::lock_guard<std::mutex> lk( filter->elems_lock_ );
   if( FD_UNLIKELY( filter->elems_.empty() ) ) return;
-  filter->notify_txn_exec( slot, txn_p );
+  filter->notify_txn_exec( slot, bank_idx, txn_p );
 }
 
 void

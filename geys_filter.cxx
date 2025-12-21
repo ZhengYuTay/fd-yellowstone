@@ -44,6 +44,15 @@ void * fd_sysvar_slot_hashes_leave( fd_slot_hashes_global_t * slot_hashes_global
                                     fd_slot_hash_t *          slot_hash );
 }
 
+static inline int
+geys_txn_alt_bounds_ok( fd_txn_t const * txn ) {
+  if( FD_UNLIKELY( txn->acct_addr_cnt > FD_TXN_ACCT_ADDR_MAX ) ) return 0;
+  if( FD_UNLIKELY( txn->addr_table_adtl_cnt > FD_TXN_ACCT_ADDR_MAX ) ) return 0;
+  if( FD_UNLIKELY( txn->addr_table_adtl_writable_cnt > txn->addr_table_adtl_cnt ) ) return 0;
+  if( FD_UNLIKELY( txn->acct_addr_cnt + txn->addr_table_adtl_cnt > FD_TXN_ACCT_ADDR_MAX ) ) return 0;
+  return 1;
+}
+
 struct CompiledFilterAccount {
     std::string name_;
     std::vector<fd_hash_t> keys_;
@@ -240,6 +249,7 @@ struct geys_filter {
     bool fast_txn_ = false;
     fd_funk_txn_xid_t slot_hashes_xid_;
     fd_slot_hash_t * slot_hashes_ = NULL;
+    fd_slot_hashes_global_t * slot_hashes_global_ = NULL;
     bool slot_hashes_valid_ = false;
     alignas(FD_SYSVAR_SLOT_HASHES_ALIGN) uchar slot_hashes_mem_[FD_SYSVAR_SLOT_HASHES_FOOTPRINT];
 
@@ -254,14 +264,22 @@ struct geys_filter {
     void notify_txn_exec(ulong slot, ulong bank_idx, fd_txn_p_t const * txn_p);
 
     fd_slot_hash_t const * slot_hashes_for_xid( fd_funk_txn_xid_t const * xid ) {
-      if( FD_UNLIKELY( !slot_hashes_valid_ || !fd_funk_txn_xid_eq( &slot_hashes_xid_, xid ) ) ) {
+      if( FD_UNLIKELY( slot_hashes_valid_ && !fd_funk_txn_xid_eq( &slot_hashes_xid_, xid ) ) ) {
+        fd_sysvar_slot_hashes_leave( slot_hashes_global_, slot_hashes_ );
+        slot_hashes_valid_ = false;
+        slot_hashes_ = NULL;
+        slot_hashes_global_ = NULL;
+      }
+      if( FD_UNLIKELY( !slot_hashes_valid_ ) ) {
         fd_slot_hashes_global_t * slot_hashes_global = fd_sysvar_slot_hashes_read( funk_, xid, slot_hashes_mem_ );
         if( FD_UNLIKELY( !slot_hashes_global ) ) {
           slot_hashes_valid_ = false;
           slot_hashes_ = NULL;
+          slot_hashes_global_ = NULL;
           return NULL;
         }
         fd_sysvar_slot_hashes_join( slot_hashes_global, &slot_hashes_ );
+        slot_hashes_global_ = slot_hashes_global;
         slot_hashes_xid_ = *xid;
         slot_hashes_valid_ = true;
       }
@@ -409,7 +427,7 @@ geys_filter::notify_txn(fd_replay_slot_completed_t * msg, fd_txn_t * txn, fd_pub
   fd_acct_addr_t alt_accts[FD_TXN_ACCT_ADDR_MAX];
   fd_pubkey_t accs_all[FD_TXN_ACCT_ADDR_MAX];
 
-  if( txn->addr_table_adtl_cnt && (load_accts_ || txn_acct_filters_) ) {
+  if( txn->addr_table_adtl_cnt && (load_accts_ || txn_acct_filters_) && FD_LIKELY( geys_txn_alt_bounds_ok( txn ) ) ) {
     fd_funk_txn_xid_t xid = { .ul = { msg->slot, msg->bank_idx } };
     fd_slot_hash_t const * hashes = slot_hashes_for_xid( &xid );
     if( hashes ) {
@@ -461,7 +479,7 @@ geys_filter::notify_txn_exec(ulong slot, ulong bank_idx, fd_txn_p_t const * txn_
   fd_acct_addr_t alt_accts[FD_TXN_ACCT_ADDR_MAX];
   fd_pubkey_t accs_all[FD_TXN_ACCT_ADDR_MAX];
 
-  if( txn->addr_table_adtl_cnt && (acct_updates_ || txn_acct_filters_) ) {
+  if( txn->addr_table_adtl_cnt && (acct_updates_ || txn_acct_filters_) && FD_LIKELY( geys_txn_alt_bounds_ok( txn ) ) ) {
     fd_funk_txn_xid_t xid = { .ul = { slot, bank_idx } };
     fd_slot_hash_t const * hashes = slot_hashes_for_xid( &xid );
     if( hashes ) {
@@ -603,7 +621,7 @@ geys_filter_notify(geys_filter_t * filter, fd_replay_slot_completed_t * msg, int
         if( filter->load_accts_ ) {
           int alt_ok = 0;
           fd_acct_addr_t alt_accts[FD_TXN_ACCT_ADDR_MAX];
-          if( txn->addr_table_adtl_cnt && hashes ) {
+          if( txn->addr_table_adtl_cnt && hashes && FD_LIKELY( geys_txn_alt_bounds_ok( txn ) ) ) {
             int err = fd_runtime_load_txn_address_lookup_tables( txn, raw, filter->funk_, &xid, msg->slot, hashes, alt_accts );
             if( FD_LIKELY( !err ) ) alt_ok = 1;
           }

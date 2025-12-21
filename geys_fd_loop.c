@@ -2,6 +2,10 @@
 
 #include "geys_fd_loop.h"
 #include "geys_filter.h"
+#include "../../util/fd_util.h"
+#include "../../util/log/fd_log.h"
+#include "../../funk/fd_funk.h"
+#include "../../discof/replay/fd_replay_tile.h"
 #include "../../tango/fd_tango_base.h"
 #include "../../util/wksp/fd_wksp_private.h"
 #include "../../disco/topo/fd_topo.h"

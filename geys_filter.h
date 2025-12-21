@@ -1,8 +1,20 @@
 #ifndef HEADER_fd_src_app_geys_filter_h
 #define HEADER_fd_src_app_geys_filter_h
 
-#include "geys_fd_loop.h"
-#include "../../flamenco/types/fd_types.h"
+#include "../../util/fd_util_base.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct fd_spad_private;
+typedef struct fd_spad_private fd_spad_t;
+
+struct fd_funk_private;
+typedef struct fd_funk_private fd_funk_t;
+
+struct fd_replay_slot_completed;
+typedef struct fd_replay_slot_completed fd_replay_slot_completed_t;
 
 typedef struct GeyserSubscribeReactor GeyserSubscribeReactor_t;
 typedef struct fd_blockstore fd_blockstore_t;
@@ -17,5 +29,9 @@ void geys_filter_add_sub(geys_filter_t * filter, /* SubscribeRequest*/ void * re
 void geys_filter_un_sub(geys_filter_t * filter, GeyserSubscribeReactor_t * reactor);
 
 void geys_filter_notify(geys_filter_t * filter, fd_replay_slot_completed_t * msg, int slot_complete, uchar * blk_data, ulong blk_sz);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* HEADER_fd_src_app_geys_filter_h */

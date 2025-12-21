@@ -3,10 +3,12 @@
 extern "C" {
 #include "../firedancer/version.h"
 #include "../../ballet/base58/fd_base58.h"
+#include "../../util/log/fd_log.h"
 #include "geys_filter.h"
 }
 
 #include <mutex>
+#include <deque>
 
 #include "geys_methods.hxx"
 
@@ -32,13 +34,23 @@ getSubscribeUpdate(void) {
 
 void
 GeyserServiceImpl::notify(fd_replay_slot_completed_t * msg) {
+  std::lock_guard<std::mutex> lk( state_mu_ );
   lastinfo_ = *msg;
+
   validhashes_[msg->block_hash] = msg->slot;
+  validhashes_fifo_.push_back( { msg->block_hash, msg->slot } );
+
+  /* Bound memory growth. */
+  while( validhashes_fifo_.size() > 4096UL ) {
+    auto const & oldest = validhashes_fifo_.front();
+    auto it = validhashes_.find( oldest.first );
+    if( it != validhashes_.end() && it->second == oldest.second ) validhashes_.erase( it );
+    validhashes_fifo_.pop_front();
+  }
 }
 
 struct GeyserSubscribeReactor : public ::grpc::ServerBidiReactor<::geyser::SubscribeRequest, ::geyser::SubscribeUpdate> {
   GeyserSubscribeReactor(GeyserServiceImpl * serv, geys_filter_t * filter) : serv_(serv), filter_(filter) {
-    std::scoped_lock smut(mut_);
     StartRead(&request_);
   }
   void OnReadDone(bool ok) override {
@@ -50,7 +62,6 @@ struct GeyserSubscribeReactor : public ::grpc::ServerBidiReactor<::geyser::Subsc
       this->Update( update );
     }
 
-    std::scoped_lock smut(mut_);
     if (ok) {
       geys_filter_add_sub(filter_, &request_, this);
       StartRead(&request_);
@@ -70,19 +81,22 @@ struct GeyserSubscribeReactor : public ::grpc::ServerBidiReactor<::geyser::Subsc
   void OnWriteDone(bool ok) override {
     std::scoped_lock smut(mut_);
     if (ok) {
-      auto i = updates_.begin();
-      delete (::geyser::SubscribeUpdate*)(*i);
-      updates_.erase(i);
+      delete updates_.front();
+      updates_.pop_front();
       if( !updates_.empty() ) {
-        StartWrite( *updates_.begin() );
+        StartWrite( updates_.front() );
       }
     }
   }
 
   void OnDone() override {
-    {
+    geys_filter_un_sub(filter_, this);
+    { /* best-effort cleanup */
       std::scoped_lock smut(mut_);
-      geys_filter_un_sub(filter_, this);
+      while( !updates_.empty() ) {
+        delete updates_.front();
+        updates_.pop_front();
+      }
     }
     delete this;
   }
@@ -91,7 +105,7 @@ struct GeyserSubscribeReactor : public ::grpc::ServerBidiReactor<::geyser::Subsc
   GeyserServiceImpl * serv_ = NULL;
   geys_filter_t * filter_ = NULL;
   ::geyser::SubscribeRequest request_;
-  std::vector<::geyser::SubscribeUpdate*> updates_;
+  std::deque<::geyser::SubscribeUpdate*> updates_;
 };
 
 ::grpc::ServerBidiReactor<::geyser::SubscribeRequest, ::geyser::SubscribeUpdate>*
@@ -133,10 +147,15 @@ GeyserServiceImpl::GetLatestBlockhash(::grpc::CallbackServerContext* context, co
   class Reactor : public grpc::ServerUnaryReactor {
     public:
       Reactor(GeyserServiceImpl * serv, const ::geyser::GetLatestBlockhashRequest* request, ::geyser::GetLatestBlockhashResponse* response) {
-        response->set_slot( serv->lastinfo_.slot );
-        FD_BASE58_ENCODE_32_BYTES( serv->lastinfo_.block_hash.uc, hash_str );
+        fd_replay_slot_completed_t lastinfo;
+        {
+          std::lock_guard<std::mutex> lk( serv->state_mu_ );
+          lastinfo = serv->lastinfo_;
+        }
+        response->set_slot( lastinfo.slot );
+        FD_BASE58_ENCODE_32_BYTES( lastinfo.block_hash.uc, hash_str );
         response->set_allocated_blockhash(new ::std::string(hash_str, hash_str_len));
-        response->set_last_valid_block_height( serv->lastinfo_.block_height );
+        response->set_last_valid_block_height( lastinfo.block_height );
         Finish(grpc::Status::OK);
       }
       void OnDone() override {
@@ -151,7 +170,12 @@ GeyserServiceImpl::GetBlockHeight(::grpc::CallbackServerContext* context, const 
   class Reactor : public grpc::ServerUnaryReactor {
     public:
       Reactor(GeyserServiceImpl * serv, const ::geyser::GetBlockHeightRequest* request, ::geyser::GetBlockHeightResponse* response) {
-        response->set_block_height( serv->lastinfo_.block_height );
+        ulong bh;
+        {
+          std::lock_guard<std::mutex> lk( serv->state_mu_ );
+          bh = serv->lastinfo_.block_height;
+        }
+        response->set_block_height( bh );
         Finish(grpc::Status::OK);
       }
       void OnDone() override {
@@ -166,7 +190,12 @@ GeyserServiceImpl::GetSlot(::grpc::CallbackServerContext* context, const ::geyse
   class Reactor : public grpc::ServerUnaryReactor {
     public:
       Reactor(GeyserServiceImpl * serv, const ::geyser::GetSlotRequest* request, ::geyser::GetSlotResponse* response) {
-        response->set_slot( serv->lastinfo_.slot );
+        ulong slot;
+        {
+          std::lock_guard<std::mutex> lk( serv->state_mu_ );
+          slot = serv->lastinfo_.slot;
+        }
+        response->set_slot( slot );
         Finish(grpc::Status::OK);
       }
       void OnDone() override {
@@ -186,12 +215,15 @@ GeyserServiceImpl::IsBlockhashValid(::grpc::CallbackServerContext* context, cons
           Finish(grpc::Status(::grpc::StatusCode::INVALID_ARGUMENT, "failed to decode hash"));
           return;
         }
-        auto i = serv->validhashes_.find(hash);
-        if( i == serv->validhashes_.end() )
-          response->set_valid(false);
-        else {
-          response->set_slot(i->second);
-          response->set_valid(true);
+        {
+          std::lock_guard<std::mutex> lk( serv->state_mu_ );
+          auto i = serv->validhashes_.find(hash);
+          if( i == serv->validhashes_.end() )
+            response->set_valid(false);
+          else {
+            response->set_slot(i->second);
+            response->set_valid(true);
+          }
         }
         Finish(grpc::Status::OK);
       }

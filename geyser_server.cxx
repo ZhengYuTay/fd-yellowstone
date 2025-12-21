@@ -6,6 +6,7 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <cstring>
 #include <stdio.h>
 #include <thread>
 
@@ -15,6 +16,8 @@
 #include "absl/strings/str_format.h"
 
 extern "C" {
+#include "../../util/fd_util.h"
+#include "../../util/log/fd_log.h"
 #include "geys_fd_loop.h"
 }
 
@@ -58,14 +61,14 @@ int main(int argc, char** argv) {
   absl::InitializeLog();
 
   auto mount_path = absl::GetFlag(FLAGS_mount_path);
-  strncpy( fd_shmem_private_base, mount_path.c_str(), sizeof(fd_shmem_private_base)-1 );
-  fd_shmem_private_base_len = mount_path.length();
+  snprintf( fd_shmem_private_base, sizeof(fd_shmem_private_base), "%s", mount_path.c_str() );
+  fd_shmem_private_base_len = (ulong)strlen( fd_shmem_private_base );
 
   geys_fd_loop_args_t loop_args;
-  strncpy(loop_args.funk_wksp, absl::GetFlag(FLAGS_funk_wksp).c_str(), 32-1);
-  strncpy(loop_args.store_wksp, absl::GetFlag(FLAGS_store_wksp).c_str(), 32-1);
-  strncpy(loop_args.notify_wksp, absl::GetFlag(FLAGS_notify_wksp).c_str(), 32-1);
-  strncpy(loop_args.repair_wksp, absl::GetFlag(FLAGS_repair_wksp).c_str(), 32-1);
+  snprintf( loop_args.funk_wksp,   sizeof(loop_args.funk_wksp),   "%s", absl::GetFlag(FLAGS_funk_wksp).c_str()   );
+  snprintf( loop_args.store_wksp,  sizeof(loop_args.store_wksp),  "%s", absl::GetFlag(FLAGS_store_wksp).c_str()  );
+  snprintf( loop_args.notify_wksp, sizeof(loop_args.notify_wksp), "%s", absl::GetFlag(FLAGS_notify_wksp).c_str() );
+  snprintf( loop_args.repair_wksp, sizeof(loop_args.repair_wksp), "%s", absl::GetFlag(FLAGS_repair_wksp).c_str() );
   geys_fd_ctx_t * loop_ctx = geys_fd_init( &loop_args );
 
   std::thread tid([loop_ctx](){ geys_fd_loop(loop_ctx); });

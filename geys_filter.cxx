@@ -6,10 +6,14 @@
 #include "geyser.grpc.pb.h"
 #include "geys_methods.hxx"
 
+#include "fd_replay_msg.h"
+
 extern "C" {
 #include "geys_filter.h"
+#include "../../util/fd_util.h"
+#include "../../util/log/fd_log.h"
+#include "../../funk/fd_funk.h"
 #include "../../ballet/txn/fd_txn.h"
-#include "../../flamenco/runtime/fd_acc_mgr.h"
 #include "../../ballet/block/fd_microblock.h"
 #include "../../ballet/base58/fd_base58.h"
 }
@@ -197,6 +201,7 @@ struct geys_filter {
         GeyserSubscribeReactor * reactor_;
     };
     std::vector<Elem> elems_;
+    std::mutex elems_lock_;
     fd_spad_t * spad_;
     fd_funk_t * funk_;
     GeyserServiceImpl * serv_;
@@ -207,6 +212,39 @@ struct geys_filter {
     void notify_slot(fd_replay_slot_completed_t * msg);
     void notify_txn(fd_replay_slot_completed_t * msg, fd_txn_t * txn, fd_pubkey_t * accs, fd_ed25519_sig_t const * sigs);
 };
+
+static inline fd_funk_rec_key_t
+geys_funk_acc_key( fd_pubkey_t const * pubkey ) {
+  fd_funk_rec_key_t key = {0};
+  fd_memcpy( key.uc, pubkey, sizeof(fd_pubkey_t) );
+  return key;
+}
+
+static uchar *
+geys_filter_copy_account( fd_spad_t *             spad,
+                          fd_funk_t *             funk,
+                          fd_funk_txn_t *         funk_txn,
+                          fd_funk_rec_key_t const *recid,
+                          ulong *                 val_sz ) {
+  fd_funk_rec_query_t   query[1];
+  fd_funk_rec_t const * rec = fd_funk_rec_query_try( funk, funk_txn ? &funk_txn->xid : NULL, recid, query );
+  if( FD_UNLIKELY( !rec ) ) return NULL;
+
+  ulong raw_sz = fd_funk_val_sz( rec );
+  if( FD_UNLIKELY( !raw_sz ) ) return NULL;
+
+  void const * raw = fd_funk_val_const( rec, fd_funk_wksp( funk ) );
+  if( FD_UNLIKELY( !raw ) ) return NULL;
+
+  uchar * buf = (uchar *)fd_spad_alloc( spad, alignof(fd_account_meta_t), raw_sz );
+  if( FD_UNLIKELY( !buf ) ) {
+    FD_LOG_WARNING(( "geyser filter could not allocate %lu bytes for account copy", raw_sz ));
+    return NULL;
+  }
+  fd_memcpy( buf, raw, raw_sz );
+  if( val_sz ) *val_sz = raw_sz;
+  return buf;
+}
 
 geys_filter_t *
 geys_filter_create(fd_spad_t * spad, fd_funk_t * funk) {
@@ -223,13 +261,21 @@ geys_filter_add_sub(geys_filter_t * filter, /* SubscribeRequest*/ void * request
   auto* request = (::geyser::SubscribeRequest *) request_void;
   auto* f = CompiledFilter::compile(request);
   if( !f) return;
+  std::lock_guard<std::mutex> lk( filter->elems_lock_ );
   filter->elems_.push_back( { f, reactor } );
-  if( !request->accounts().empty() || !request->blocks().empty())
-    filter->load_accts_ = true;
+
+  bool needs_accts = !request->accounts().empty();
+  if( !needs_accts ) {
+    for( auto const & blk : f->blks_ ) {
+      if( blk->include_accounts_ ) { needs_accts = true; break; }
+    }
+  }
+  if( needs_accts ) filter->load_accts_ = true;
 }
 
 void
 geys_filter_un_sub(geys_filter_t * filter, GeyserSubscribeReactor_t * reactor) {
+  std::lock_guard<std::mutex> lk( filter->elems_lock_ );
   for( auto i = filter->elems_.begin(); i != filter->elems_.end(); ) {
     if( i->reactor_ == reactor ) {
       delete i->filter_;
@@ -237,6 +283,16 @@ geys_filter_un_sub(geys_filter_t * filter, GeyserSubscribeReactor_t * reactor) {
     } else
       ++i;
   }
+
+  bool load_accts = false;
+  for( auto const & i : filter->elems_ ) {
+    if( !i.filter_->accts_.empty() ) { load_accts = true; break; }
+    for( auto const & blk : i.filter_->blks_ ) {
+      if( blk->include_accounts_ ) { load_accts = true; break; }
+    }
+    if( load_accts ) break;
+  }
+  filter->load_accts_ = load_accts;
 }
 
 void
@@ -280,7 +336,26 @@ geys_filter::notify_txn(fd_replay_slot_completed_t * msg, fd_txn_t * txn, fd_pub
 
 void
 geys_filter_notify(geys_filter_t * filter, fd_replay_slot_completed_t * msg, int slot_complete, uchar * blk_data, ulong blk_sz) {
+  if( FD_UNLIKELY( !filter->serv_ ) ) return;
   filter->serv_->notify(msg);
+
+  std::lock_guard<std::mutex> lk( filter->elems_lock_ );
+  if( FD_UNLIKELY( filter->elems_.empty() ) ) return;
+
+  int need_parse = filter->load_accts_;
+  if( !need_parse ) {
+    for( auto const & i : filter->elems_ ) {
+      if( !i.filter_->txns_.empty() ) { need_parse = 1; break; }
+      for( auto const & blk : i.filter_->blks_ ) {
+        if( blk->include_transactions_ ) { need_parse = 1; break; }
+      }
+      if( need_parse ) break;
+    }
+  }
+  if( FD_UNLIKELY( !need_parse ) ) {
+    if( slot_complete ) filter->notify_slot(msg);
+    return;
+  }
 
   fd_funk_txn_map_t * txn_map = fd_funk_txn_map( filter->funk_ );
   fd_funk_txn_xid_t xid;
@@ -306,7 +381,7 @@ geys_filter_notify(geys_filter_t * filter, fd_replay_slot_completed_t * msg, int
         uchar txn_out[FD_TXN_MAX_SZ];
         ulong pay_sz = 0;
         const uchar* raw = (const uchar *)blk_data + blockoff;
-        ulong txn_sz = fd_txn_parse_core(raw, fd_ulong_min(blk_sz - blockoff, FD_TXN_MTU), txn_out, NULL, &pay_sz);
+        ulong txn_sz = fd_txn_parse_core( raw, fd_ulong_min( blk_sz - blockoff, FD_TXN_MTU ), txn_out, NULL, &pay_sz, FD_TXN_INSTR_MAX );
         if ( txn_sz == 0 || txn_sz > FD_TXN_MAX_SZ ) {
           FD_LOG_ERR( ( "failed to parse transaction %lu in microblock %lu", txn_idx, mblk ) );
         }
@@ -325,10 +400,10 @@ geys_filter_notify(geys_filter_t * filter, fd_replay_slot_completed_t * msg, int
 
             fd_spad_push(filter->spad_);
 
-            fd_funk_rec_key_t recid = fd_funk_acc_key(&accs[i]);
-            ulong val_sz;
-            const uchar * val = (const uchar *) fd_funk_rec_query_copy( filter->funk_, funk_txn, &recid, fd_spad_virtual(filter->spad_), &val_sz );
-            if( val ) {
+            fd_funk_rec_key_t recid = geys_funk_acc_key(&accs[i]);
+            ulong val_sz = 0UL;
+            uchar * val = geys_filter_copy_account( filter->spad_, filter->funk_, funk_txn, &recid, &val_sz );
+            if( val && val_sz>=sizeof(fd_account_meta_t) ) {
               filter->notify_acct(msg->slot, &accs[i], sigs, (fd_account_meta_t *)val, val + sizeof(fd_account_meta_t), val_sz - sizeof(fd_account_meta_t));
             }
 

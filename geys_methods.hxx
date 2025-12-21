@@ -4,10 +4,17 @@
 #include "geyser.grpc.pb.h"
 
 #include <map>
+#include <mutex>
+#include <deque>
+#include <utility>
+
+#include "fd_replay_msg.h"
 
 extern "C" {
 #include "geys_fd_loop.h"
 #include "geys_filter.h"
+#include "../../ballet/ed25519/fd_ed25519.h"
+#include "../../ballet/txn/fd_txn.h"
 }
 
 struct fd_hash_cmp {
@@ -23,6 +30,8 @@ class GeyserServiceImpl final : public geyser::Geyser::CallbackService{
     geys_filter_t * filt_;
     fd_replay_slot_completed_t lastinfo_;
     std::map<fd_hash_t,ulong,fd_hash_cmp> validhashes_;
+    std::deque<std::pair<fd_hash_t,ulong>> validhashes_fifo_;
+    std::mutex state_mu_;
 
   public:
     GeyserServiceImpl(geys_fd_ctx_t * loop_ctx);

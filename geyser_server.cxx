@@ -15,6 +15,8 @@
 #include "absl/log/initialize.h"
 #include "absl/strings/str_format.h"
 
+#include <grpc/impl/channel_arg_names.h>
+
 extern "C" {
 #include "../../util/fd_util.h"
 #include "../../util/log/fd_log.h"
@@ -28,6 +30,9 @@ ABSL_FLAG(std::string, store_wksp, "fd1_store.wksp", "Store workspace");
 ABSL_FLAG(std::string, notify_wksp, "fd1_replay_out.wksp", "Source of replay notifications");
 ABSL_FLAG(std::string, replay_exec_wksp, "fd1_replay_exec.wksp", "Source of replay->exec transaction messages");
 ABSL_FLAG(std::string, exec_replay_wksp, "fd1_exec_replay.wksp", "Source of exec->replay completion messages");
+ABSL_FLAG(int, grpc_max_ping_strikes, 0, "Max ping strikes before GOAWAY (0 = unlimited).");
+ABSL_FLAG(int, grpc_min_recv_ping_interval_ms, 0, "Min ms between client pings when streams are active.");
+ABSL_FLAG(bool, grpc_permit_keepalive_without_calls, true, "Permit keepalive pings without active RPCs.");
 
 void
 RunServer(uint16_t port, geys_fd_ctx_t * loop_ctx) {
@@ -37,6 +42,12 @@ RunServer(uint16_t port, geys_fd_ctx_t * loop_ctx) {
   grpc::EnableDefaultHealthCheckService(true);
   grpc::reflection::InitProtoReflectionServerBuilderPlugin();
   grpc::ServerBuilder builder;
+  builder.AddChannelArgument(GRPC_ARG_HTTP2_MAX_PING_STRIKES,
+                             absl::GetFlag(FLAGS_grpc_max_ping_strikes));
+  builder.AddChannelArgument(GRPC_ARG_HTTP2_MIN_RECV_PING_INTERVAL_WITHOUT_DATA_MS,
+                             absl::GetFlag(FLAGS_grpc_min_recv_ping_interval_ms));
+  builder.AddChannelArgument(GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS,
+                             absl::GetFlag(FLAGS_grpc_permit_keepalive_without_calls) ? 1 : 0);
   // Listen on the given address without any authentication mechanism.
   builder.AddListeningPort(server_address, grpc::InsecureServerCredentials());
   // One thread for development

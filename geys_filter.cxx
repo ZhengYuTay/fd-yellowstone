@@ -1,6 +1,7 @@
 #include "local-pragmas.h"
 
 #include <mutex>
+#include <unordered_set>
 #include <vector>
 
 #include "geyser.grpc.pb.h"
@@ -44,6 +45,20 @@ void * fd_sysvar_slot_hashes_leave( fd_slot_hashes_global_t * slot_hashes_global
                                     fd_slot_hash_t *          slot_hash );
 }
 
+struct fd_hash_hasher {
+  size_t operator()( fd_hash_t const & key ) const noexcept {
+    ulong mix = key.ul[0] ^ key.ul[1] ^ key.ul[2] ^ key.ul[3];
+    return (size_t)fd_ulong_hash( mix );
+  }
+};
+
+struct fd_hash_equal {
+  bool operator()( fd_hash_t const & a, fd_hash_t const & b ) const noexcept {
+    return ( a.ul[0]==b.ul[0] ) & ( a.ul[1]==b.ul[1] ) &
+           ( a.ul[2]==b.ul[2] ) & ( a.ul[3]==b.ul[3] );
+  }
+};
+
 static inline int
 geys_txn_alt_bounds_ok( fd_txn_t const * txn ) {
   if( FD_UNLIKELY( txn->acct_addr_cnt > FD_TXN_ACCT_ADDR_MAX ) ) return 0;
@@ -55,8 +70,8 @@ geys_txn_alt_bounds_ok( fd_txn_t const * txn ) {
 
 struct CompiledFilterAccount {
     std::string name_;
-    std::vector<fd_hash_t> keys_;
-    std::vector<fd_hash_t> owners_;
+    std::unordered_set<fd_hash_t, fd_hash_hasher, fd_hash_equal> keys_;
+    std::unordered_set<fd_hash_t, fd_hash_hasher, fd_hash_equal> owners_;
 };
 
 struct CompiledFilterSlot {
@@ -108,17 +123,19 @@ CompiledFilter::compile_internal(::geyser::SubscribeRequest * request) {
     auto* a = new CompiledFilterAccount();
     a->name_ = i.first;
     auto& f = i.second;
+    a->keys_.reserve( (size_t)f.account_size() );
+    a->owners_.reserve( (size_t)f.owner_size() );
     for( int j = 0; j < f.account_size(); ++j ) {
       auto& s = f.account(j);
       fd_hash_t hash;
       if( !fd_base58_decode_32( s.c_str(), hash.uc ) ) return false;
-      a->keys_.push_back(hash);
+      a->keys_.insert(hash);
     }
     for( int j = 0; j < f.owner_size(); ++j ) {
       auto& s = f.owner(j);
       fd_hash_t hash;
       if( !fd_base58_decode_32( s.c_str(), hash.uc ) ) return false;
-      a->owners_.push_back(hash);
+      a->owners_.insert(hash);
     }
     accts_.emplace_back(a);
     hasfilter = true;
@@ -135,6 +152,9 @@ CompiledFilter::compile_internal(::geyser::SubscribeRequest * request) {
     auto* a = new CompiledFilterTxn();
     a->name_ = i.first;
     auto& f = i.second;
+    a->acct_include_.reserve( (size_t)f.account_include_size() );
+    a->acct_exclude_.reserve( (size_t)f.account_exclude_size() );
+    a->acct_required_.reserve( (size_t)f.account_required_size() );
     for( int j = 0; j < f.account_include_size(); ++j ) {
       auto& s = f.account_include(j);
       fd_hash_t hash;
@@ -161,6 +181,7 @@ CompiledFilter::compile_internal(::geyser::SubscribeRequest * request) {
     auto* a = new CompiledFilterBlock();
     a->name_ = i.first;
     auto& f = i.second;
+    a->acct_include_.reserve( (size_t)f.account_include_size() );
     for( int j = 0; j < f.account_include_size(); ++j ) {
       auto& s = f.account_include(j);
       fd_hash_t hash;
@@ -178,12 +199,18 @@ CompiledFilter::compile_internal(::geyser::SubscribeRequest * request) {
 
 bool
 CompiledFilter::filterAccount(fd_pubkey_t * key, fd_account_meta_t * meta, const uchar * val, ulong val_sz) {
+  (void)val;
+  (void)val_sz;
+  fd_hash_t owner;
+  int owner_init = 0;
   for( auto& f : accts_ ) {
-    for( auto& h : f->keys_ ) {
-      if( !memcmp( h.uc, key->uc, 32 ) ) return true;
-    }
-    for( auto& h : f->owners_ ) {
-      if( !memcmp( h.uc, meta->owner, 32 ) ) return true;
+    if( !f->keys_.empty() && f->keys_.find( *key ) != f->keys_.end() ) return true;
+    if( !f->owners_.empty() ) {
+      if( !owner_init ) {
+        fd_memcpy( owner.uc, meta->owner, 32UL );
+        owner_init = 1;
+      }
+      if( f->owners_.find( owner ) != f->owners_.end() ) return true;
     }
   }
   return false;
@@ -246,7 +273,10 @@ struct geys_filter {
     bool load_accts_ = false;
     bool acct_updates_ = false;
     bool txn_acct_filters_ = false;
+    bool acct_owner_filters_ = false;
+    bool block_includes_accounts_ = false;
     bool fast_txn_ = false;
+    std::unordered_set<fd_hash_t, fd_hash_hasher, fd_hash_equal> acct_keys_;
     fd_funk_txn_xid_t slot_hashes_xid_;
     fd_slot_hash_t * slot_hashes_ = NULL;
     fd_slot_hashes_global_t * slot_hashes_global_ = NULL;
@@ -256,6 +286,7 @@ struct geys_filter {
     geys_filter(fd_spad_t * spad, fd_funk_t * funk) : spad_(spad), funk_(funk) {
       fd_memset( &slot_hashes_xid_, 0, sizeof(slot_hashes_xid_) );
     }
+    void rebuild_state( void );
     void notify_acct(ulong slot, fd_pubkey_t * key, fd_ed25519_sig_t const * sig, fd_account_meta_t * meta, const uchar * val, ulong val_sz);
     void notify_acct_fast(ulong slot, fd_pubkey_t * key, fd_ed25519_sig_t const * sig, fd_account_meta_t * meta, const uchar * val, ulong val_sz);
     void notify_slot(fd_replay_slot_completed_t * msg);
@@ -292,6 +323,19 @@ geys_funk_acc_key( fd_pubkey_t const * pubkey ) {
   fd_funk_rec_key_t key = {0};
   fd_memcpy( key.uc, pubkey, sizeof(fd_pubkey_t) );
   return key;
+}
+
+static fd_funk_txn_t *
+geys_funk_txn_query( fd_funk_txn_map_t * txn_map,
+                     fd_funk_txn_xid_t const * xid ) {
+  fd_funk_txn_map_query_t query[1];
+  for(;;) {
+    int err = fd_funk_txn_map_query_try( txn_map, xid, NULL, query, FD_MAP_FLAG_BLOCKING );
+    if( FD_UNLIKELY( err==FD_MAP_ERR_AGAIN ) ) continue;
+    if( FD_UNLIKELY( err!=FD_MAP_SUCCESS ) ) return NULL;
+    fd_funk_txn_t * txn = fd_funk_txn_map_query_ele( query );
+    if( FD_LIKELY( fd_funk_txn_map_query_test( query )==FD_MAP_SUCCESS ) ) return txn;
+  }
 }
 
 static uchar *
@@ -331,28 +375,56 @@ geys_filter_set_service(geys_filter_t * filter, /* GeyserServiceImpl */ void * s
 }
 
 void
+geys_filter::rebuild_state( void ) {
+  load_accts_ = false;
+  acct_updates_ = false;
+  txn_acct_filters_ = false;
+  acct_owner_filters_ = false;
+  block_includes_accounts_ = false;
+  acct_keys_.clear();
+  {
+    ulong key_cnt = 0UL;
+    for( auto const & i : elems_ ) {
+      for( auto const & acct : i.filter_->accts_ ) {
+        key_cnt += acct->keys_.size();
+      }
+    }
+    acct_keys_.reserve( key_cnt );
+  }
+
+  for( auto const & i : elems_ ) {
+    if( !i.filter_->accts_.empty() ) {
+      load_accts_ = true;
+      acct_updates_ = true;
+      for( auto const & acct : i.filter_->accts_ ) {
+        if( !acct->owners_.empty() ) acct_owner_filters_ = true;
+        for( auto const & key : acct->keys_ ) acct_keys_.insert( key );
+      }
+    }
+    for( auto const & t : i.filter_->txns_ ) {
+      if( !t->acct_include_.empty() || !t->acct_exclude_.empty() || !t->acct_required_.empty() ) {
+        txn_acct_filters_ = true;
+        break;
+      }
+    }
+    for( auto const & blk : i.filter_->blks_ ) {
+      if( blk->include_accounts_ ) {
+        load_accts_ = true;
+        block_includes_accounts_ = true;
+        break;
+      }
+    }
+  }
+}
+
+void
 geys_filter_add_sub(geys_filter_t * filter, /* SubscribeRequest*/ void * request_void, GeyserSubscribeReactor_t * reactor) {
   auto* request = (::geyser::SubscribeRequest *) request_void;
   auto* f = CompiledFilter::compile(request);
   if( !f) return;
   std::lock_guard<std::mutex> lk( filter->elems_lock_ );
   filter->elems_.push_back( { f, reactor } );
-
-  if( !request->accounts().empty() ) filter->acct_updates_ = true;
-  for( auto const & t : f->txns_ ) {
-    if( !t->acct_include_.empty() || !t->acct_exclude_.empty() || !t->acct_required_.empty() ) {
-      filter->txn_acct_filters_ = true;
-      break;
-    }
-  }
-
-  bool needs_accts = !request->accounts().empty();
-  if( !needs_accts ) {
-    for( auto const & blk : f->blks_ ) {
-      if( blk->include_accounts_ ) { needs_accts = true; break; }
-    }
-  }
-  if( needs_accts ) filter->load_accts_ = true;
+  filter->rebuild_state();
 }
 
 void
@@ -365,31 +437,13 @@ geys_filter_un_sub(geys_filter_t * filter, GeyserSubscribeReactor_t * reactor) {
     } else
       ++i;
   }
-
-  bool load_accts = false;
-  bool acct_updates = false;
-  bool txn_acct_filters = false;
-  for( auto const & i : filter->elems_ ) {
-    if( !i.filter_->accts_.empty() ) { load_accts = true; acct_updates = true; }
-    for( auto const & t : i.filter_->txns_ ) {
-      if( !t->acct_include_.empty() || !t->acct_exclude_.empty() || !t->acct_required_.empty() ) {
-        txn_acct_filters = true;
-        break;
-      }
-    }
-    for( auto const & blk : i.filter_->blks_ ) {
-      if( blk->include_accounts_ ) { load_accts = true; break; }
-    }
-  }
-  filter->load_accts_ = load_accts;
-  filter->acct_updates_ = acct_updates;
-  filter->txn_acct_filters_ = txn_acct_filters;
+  filter->rebuild_state();
 }
 
 void
 geys_filter::notify_acct(ulong slot, fd_pubkey_t * key, fd_ed25519_sig_t const * sig, fd_account_meta_t * meta, const uchar * val, ulong val_sz) {
   for( auto& i : elems_ ) {
-    if( !fast_txn_ && i.filter_->filterAccount(key, meta, val, val_sz) ) {
+    if( !fast_txn_ && !i.filter_->accts_.empty() && i.filter_->filterAccount(key, meta, val, val_sz) ) {
       GeyserServiceImpl::updateAcct(i.reactor_, slot, key, sig, meta, val, val_sz);
     }
     for( auto& j : i.filter_->blks_ ) {
@@ -404,6 +458,7 @@ geys_filter::notify_acct(ulong slot, fd_pubkey_t * key, fd_ed25519_sig_t const *
 void
 geys_filter::notify_acct_fast(ulong slot, fd_pubkey_t * key, fd_ed25519_sig_t const * sig, fd_account_meta_t * meta, const uchar * val, ulong val_sz) {
   for( auto& i : elems_ ) {
+    if( i.filter_->accts_.empty() ) continue;
     if( i.filter_->filterAccount(key, meta, val, val_sz) ) {
       GeyserServiceImpl::updateAcct(i.reactor_, slot, key, sig, meta, val, val_sz);
     }
@@ -501,17 +556,19 @@ geys_filter::notify_txn_exec(ulong slot, ulong bank_idx, fd_txn_p_t const * txn_
   }
 
   if( acct_updates_ ) {
+    int filter_by_key = (!acct_owner_filters_) && (!acct_keys_.empty());
     fd_funk_txn_map_t * txn_map = fd_funk_txn_map( funk_ );
     fd_funk_txn_xid_t xid;
     xid.ul[0] = slot;
     xid.ul[1] = bank_idx;
-    fd_funk_txn_t * funk_txn = fd_funk_txn_query( &xid, txn_map );
+    fd_funk_txn_t * funk_txn = geys_funk_txn_query( txn_map, &xid );
     if( FD_UNLIKELY( !funk_txn ) ) return;
 
     for( int i = 0; i < txn->acct_addr_cnt; i++ ) {
       bool writable = ((i < (int)txn->signature_cnt - txn->readonly_signed_cnt) ||
                        ((i >= (int)txn->signature_cnt) && (i < (int)txn->acct_addr_cnt - txn->readonly_unsigned_cnt)));
       if( !writable ) continue;
+      if( filter_by_key && acct_keys_.find( accs[i] ) == acct_keys_.end() ) continue;
 
       fd_spad_push(spad_);
 
@@ -530,6 +587,7 @@ geys_filter::notify_txn_exec(ulong slot, ulong bank_idx, fd_txn_p_t const * txn_
       for( int i = 0; i < (int)txn->addr_table_adtl_cnt; i++ ) {
         bool writable = (i < (int)txn->addr_table_adtl_writable_cnt);
         if( !writable ) continue;
+        if( filter_by_key && acct_keys_.find( alt_pubkeys[i] ) == acct_keys_.end() ) continue;
 
         fd_spad_push(spad_);
 
@@ -578,11 +636,16 @@ geys_filter_notify(geys_filter_t * filter, fd_replay_slot_completed_t * msg, int
   fd_funk_txn_xid_t xid;
   xid.ul[0] = msg->slot;
   xid.ul[1] = msg->bank_idx;
-  fd_funk_txn_t * funk_txn = fd_funk_txn_query( &xid, txn_map );
+  fd_funk_txn_t * funk_txn = geys_funk_txn_query( txn_map, &xid );
   fd_slot_hash_t const * hashes = NULL;
   if( filter->load_accts_ || filter->txn_acct_filters_ ) {
     hashes = filter->slot_hashes_for_xid( &xid );
   }
+
+  int filter_by_key = filter->acct_updates_ &&
+                      (!filter->acct_owner_filters_) &&
+                      (!filter->acct_keys_.empty()) &&
+                      (!filter->block_includes_accounts_);
 
   ulong blockoff = 0;
   while (blockoff < blk_sz) {
@@ -630,6 +693,7 @@ geys_filter_notify(geys_filter_t * filter, fd_replay_slot_completed_t * msg, int
             bool writable = ((i < txn->signature_cnt - txn->readonly_signed_cnt) ||
                              ((i >= txn->signature_cnt) && (i < txn->acct_addr_cnt - txn->readonly_unsigned_cnt)));
             if( !writable ) continue;
+            if( filter_by_key && filter->acct_keys_.find( accs[i] ) == filter->acct_keys_.end() ) continue;
 
             fd_spad_push(filter->spad_);
 
@@ -648,6 +712,7 @@ geys_filter_notify(geys_filter_t * filter, fd_replay_slot_completed_t * msg, int
             for( int i = 0; i < (int)txn->addr_table_adtl_cnt; i++ ) {
               bool writable = (i < (int)txn->addr_table_adtl_writable_cnt);
               if( !writable ) continue;
+              if( filter_by_key && filter->acct_keys_.find( alt_pubkeys[i] ) == filter->acct_keys_.end() ) continue;
 
               fd_spad_push(filter->spad_);
 
